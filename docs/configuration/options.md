@@ -68,8 +68,8 @@ control_socket = "$DBDIR/rspamd.sock mode=0600";
 |`filters`| comma separated string that defines enabled **internal** (not Lua) Rspamd filters; for a list of the internal filters please check the [modules page](/modules/)
 |`fips_mode`| enable FIPS 140-2 mode in OpenSSL
 |`full_gc_iters`| task scanned before memory gc is performed (default: 0 - disabled)
-|`heartbeat_interval`| time between workers heartbeats (default: 10.0)
-|`heartbeats_loss_max`| maximum count of heartbeats to be lost before trying to terminate a worker (default: 0 - disabled)
+|`heartbeat_interval`| time between workers heartbeats (default: 10.0); see [worker heartbeats](#worker-heartbeats)
+|`heartbeats_loss_max`| maximum count of heartbeats to be lost before trying to terminate a worker (default: 12, 0 - disabled); see [worker heartbeats](#worker-heartbeats)
 |`history_file`| this file is automatically created and refreshed on shutdown to preserve the rolling history of operations displayed by the WebUI across restarts
 |`history_rows`| number of rows in the recent history table (default: 200)
 |`hs_cache_dir`| path directory where rspamd would save hyperscan cache
@@ -114,6 +114,32 @@ control_socket = "$DBDIR/rspamd.sock mode=0600";
 |`words_decay`| start skipping words at this amount
 |`zstd_input_dictionary`| dictionary for zstd inbound protocol compression
 |`zstd_output_dictionary`| dictionary for outbound zstd compression
+
+## Worker heartbeats
+
+Every worker sends a heartbeat to the main process each `heartbeat_interval`. A worker that is stuck in a synchronous loop, in Lua or in C, sends none, and `task_timeout` cannot stop it while Lua code runs. The main process checks every worker each `2 * heartbeat_interval`, logs `lost k heartbeat from worker ...` for each check without a heartbeat, and with `heartbeats_loss_max` set it replaces the worker:
+
+* at `k = heartbeats_loss_max` it sends SIGTERM, about `2 * heartbeat_interval * (heartbeats_loss_max + 1)` seconds after the last heartbeat
+* two checks later it sends SIGKILL, about `2 * heartbeat_interval * (heartbeats_loss_max + 3)` seconds after the last heartbeat
+* a new worker is started in place of the terminated one
+
+A worker that reports itself busy, as during hyperscan or regexp map compilation, is not checked.
+
+| `heartbeat_interval` | `heartbeats_loss_max` | SIGTERM | SIGKILL |
+|---|---|---|---|
+| 5 s | 6 | ~70 s | ~90 s |
+| 10 s (default) | 12 (default) | ~4.3 min | ~5 min |
+| 20 s | 12 | ~8.7 min | ~10 min |
+
+To give workers more time, raise `heartbeat_interval`, `heartbeats_loss_max` or both. To replace a stuck worker sooner, lower them, but keep the kill above the longest single synchronous task of a worker in your setup, such as one scan. For example, to kill a stuck worker after about 90 seconds:
+
+```hcl
+# /etc/rspamd/local.d/options.inc
+heartbeat_interval = 5s;
+heartbeats_loss_max = 6;
+```
+
+`heartbeats_loss_max = 0` turns the kill off: the main process only logs lost heartbeats.
 
 ## DNS options
 
