@@ -2233,3 +2233,134 @@ local first = urls[1]
 ```
 
 In selectors, avoid `first`, `last` and `nth` on URL lists. Match on the whole list instead, or use a custom Lua selector that sorts the URLs first.
+
+## Migration to Rspamd 4.3.2
+
+### 1. Workers That Lose Heartbeats Are Terminated
+
+`heartbeats_loss_max` now defaults to `12` instead of `0` ([#6413](https://github.com/rspamd/rspamd/pull/6413), [a29325aad](https://github.com/rspamd/rspamd/commit/a29325aad)). Before 4.3.2, the main process only logged lost heartbeats, and a stuck worker stayed stuck. Now the main process terminates that worker and starts a new one. With the default `heartbeat_interval` of 10 seconds, it sends SIGTERM after about 4.3 minutes without a heartbeat and SIGKILL after about 5 minutes. A worker that reports itself busy is not checked, for example while it compiles Hyperscan databases or regexp maps.
+
+**Who is affected:** Installations where a worker can block for minutes. The usual cause is a long synchronous loop in Lua or C code, such as a slow custom rule. Scans that are running on a terminated worker fail, and the MTA handles them like any other failed scan.
+
+1. Before upgrading, check whether workers already lose heartbeats. Rspamd 4.3.1 logs each lost heartbeat:
+```bash
+grep -E 'lost ([0-9]+ )?heartbeat from worker' /var/log/rspamd/rspamd.log
+```
+A worker that reaches `lost 12 heartbeat` will be terminated after the upgrade.
+2. Fix the code that blocks the worker. Until you can, raise the limit or turn termination off in `local.d/options.inc`:
+~~~hcl
+# Wait for more lost heartbeats before terminating a worker
+heartbeats_loss_max = 30;
+# Or keep the pre-4.3.2 behaviour (log only, never terminate)
+# heartbeats_loss_max = 0;
+~~~
+3. After the upgrade, look for terminated workers:
+```bash
+grep -E '(terminate|force kill) worker type' /var/log/rspamd/rspamd.log
+```
+
+### 2. Stricter HTTP Parsing
+
+The bundled HTTP parser now refuses requests and replies that it used to accept or frame in its own way ([#6398](https://github.com/rspamd/rspamd/pull/6398), [34a43948d](https://github.com/rspamd/rspamd/commit/34a43948d), [227e577e0](https://github.com/rspamd/rspamd/commit/227e577e0), [495896e2e](https://github.com/rspamd/rspamd/commit/495896e2e), [ea04f9909](https://github.com/rspamd/rspamd/commit/ea04f9909), [6d9e941f8](https://github.com/rspamd/rspamd/commit/6d9e941f8), [7f86adbc9](https://github.com/rspamd/rspamd/commit/7f86adbc9)). Several of these forms could be used for request smuggling.
+
+The scanner, the controller and the proxy now refuse a request that has any of the following:
+
+- two `Content-Length` headers (even identical ones), an empty `Content-Length`, or blanks inside the number
+- `Transfer-Encoding` together with `Content-Length`, or a `Transfer-Encoding` whose last coding is not `chunked`
+- an HTTP version other than `HTTP/1.0` or `HTTP/1.1`
+- control bytes such as NUL in a header value or in the request line
+- an unknown method, or a URL longer than 64 KB
+
+The controller answers such a request with `400`. The scanner and the proxy close the connection. The MTA treats this as a failed scan, so depending on its settings it either defers the message or accepts it unscanned. Version-less spamc request lines are still accepted.
+
+Clients can no longer pipeline requests. If a client sends a second request before it has read the reply to the first, it gets only the first reply, and then the connection is closed ([9105e8a65](https://github.com/rspamd/rspamd/commit/9105e8a65)).
+
+Replies are checked too. A fetch from an HTTP map, a `rspamd_http` request or a proxy backend now fails if the reply has any of the following:
+
+- `Transfer-Encoding` together with `Content-Length`, for example `Transfer-Encoding: identity` from an old server
+- a second `Transfer-Encoding` line after `chunked`, including a repeated `Transfer-Encoding: chunked`
+- a status code that does not have three digits, or control bytes in the reason phrase
+
+**Who is affected:** These setups can be affected:
+
+- custom clients and scripts that send HTTP to Rspamd directly
+- load balancers and proxies in front of Rspamd
+- clients that pipeline requests
+- HTTP map and service endpoints on non-standard servers
+
+1. Before you move production traffic, mirror it to a 4.3.2 node with `rspamd_proxy`, as described in the upgrade guide at the top of this page.
+2. Look for refused requests and failed fetches:
+```bash
+grep 'HTTP parser error' /var/log/rspamd/rspamd.log
+```
+3. Fix the client or the server that sent the bad message. For example, if a map server sends both `Transfer-Encoding` and `Content-Length`, configure it to send only one of them.
+
+### 3. Reputation `exclusion_map` Takes Effect
+
+Before 4.3.2, `exclusion_map` in the `reputation` module did not work as documented ([#6408](https://github.com/rspamd/rspamd/pull/6408), [f81241f5b](https://github.com/rspamd/rspamd/commit/f81241f5b), [6d9e941f8](https://github.com/rspamd/rspamd/commit/6d9e941f8)):
+
+- When it was set at the rule level, it was ignored.
+- When it was set in the `selector` block, the `ip`, `dkim` and `url` rules failed on every message, so those rules gave no results.
+- The `generic` selector ignored the map of its rule.
+
+Now the map is read from either place and applied. Excluded values stop getting reputation scores. `ip`, `dkim` and `url` rules that have a map in the `selector` block start scoring messages.
+
+**Who is affected:** Installations that set `exclusion_map` in `reputation` rules. Their effective scores can change at upgrade time.
+
+1. Find the rules that use it:
+```bash
+grep -rn 'exclusion_map' /etc/rspamd/local.d/reputation.conf /etc/rspamd/override.d/reputation.conf
+```
+2. Check that each map lists only the values you want to exclude. Before the upgrade, these maps had no effect, so their content may never have been tested.
+3. After the upgrade, compare how often the symbols of these rules fire:
+```bash
+rspamc counters
+```
+
+### 4. Fractional Return Values of Lua Symbols Are Used as the Weight
+
+When a symbol callback returned a number as its first value, Rspamd used to convert that number to an integer ([08bbc6566](https://github.com/rspamd/rspamd/commit/08bbc6566)). Now the number is used as the weight without conversion. Any finite non-zero number inserts the symbol with that weight. Zero inserts nothing. NaN and infinity are logged and ignored.
+
+| Callback returns | Before 4.3.2 | 4.3.2 |
+|---|---|---|
+| `return 0.5` | not inserted | inserted, weight 0.5 |
+| `return -0.3` | not inserted | inserted, weight -0.3 |
+| `return 2.7` | weight 2 | weight 2.7 |
+| `return 0.5, 1.0` | not inserted | inserted, weight 1.0 |
+| `return true, 0.5` | weight 0.5 | weight 0.5 (unchanged) |
+
+A symbol registered with `flags = 'coro'` now rejects a string or a table as its first value, as a plain symbol already did. Before 4.3.2, a numeric string such as `"1"` inserted the symbol.
+
+**Who is affected:** Custom Lua rules in `rspamd.local.lua`, in `lua.local.d/` or in custom plugins that return a computed number, such as a ratio or a probability. Rules that return `true`, `false`, an integer or `true, weight` are not affected.
+
+1. Find callbacks that return a computed value:
+```bash
+grep -rnE 'return [A-Za-z_]' /etc/rspamd/rspamd.local.lua /etc/rspamd/lua.local.d \
+  | grep -vE 'return (true|false|nil)\b'
+```
+2. To keep the old behaviour, return an explicit result:
+```lua
+-- Before 4.3.2, `return ratio` (ratio >= 0) inserted the symbol only
+-- when ratio >= 1, with the integer part as the weight
+if ratio >= 1 then
+  return true, math.floor(ratio)
+end
+return false
+```
+
+### 5. HTTP Methods Are Checked, Not Replaced
+
+Rspamd no longer replaces an HTTP method without telling you ([#6397](https://github.com/rspamd/rspamd/pull/6397), [a60234d5e](https://github.com/rspamd/rspamd/commit/a60234d5e)):
+
+- **`rspamd_http.request`:** It used to replace a method it did not know with POST (with a body) or GET (without one). Now it raises a Lua error for an unknown method, for a legacy `SYMBOLS` or `CHECK` method, and for a `method` that is not a string. Method names are case-insensitive, and `QUERY` is now supported.
+- **Scan endpoints such as `/checkv2`:** They accept only GET and POST. Any other method gets `405` with an `Allow` header.
+- **Controller:** It answers a method that it does not accept with `405` instead of `500 Invalid method`.
+- **`rspamd_proxy`:** It forwards the client's method to backends. Before 4.3.2, it always sent GET or POST.
+
+**Who is affected:** Custom Lua code that sets `method` in `rspamd_http.request`. Also clients or monitoring checks that call Rspamd with methods other than GET and POST, or that expect `500` for a wrong method.
+
+1. Find the methods your Lua code sets:
+```bash
+grep -rnE 'method *=' /etc/rspamd --include='*.lua'
+```
+2. Replace any value that is not a standard HTTP method name.
