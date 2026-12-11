@@ -2364,3 +2364,76 @@ Rspamd no longer replaces an HTTP method without telling you ([#6397](https://gi
 grep -rnE 'method *=' /etc/rspamd --include='*.lua'
 ```
 2. Replace any value that is not a standard HTTP method name.
+
+## Migration to Rspamd 4.3.3
+
+### 1. Messages That Hang Workers Are Soft Rejected by Default
+
+Rspamd 4.3.3 adds a hang blacklist ([#6414](https://github.com/rspamd/rspamd/pull/6414), [7aa240602](https://github.com/rspamd/rspamd/commit/7aa240602)). Before MIME parsing, each scan gets a fingerprint: a keyed hash of the raw `Message-ID`, `Date` and `From` header lines and the body. When the main process aborts a worker that is stuck in a task, it records a strike against that fingerprint. Two strikes within `hang_blacklist_window` (1h) put the message on the blacklist for `hang_blacklist_ttl` (1d). While it is listed, workers soft reject it without parsing it, so the MTA defers it. Before this change, each MTA retry could hang another worker. If other workers are stuck at the same moment, no strike is recorded, because that is a stall of the host and not a bad message.
+
+After `hang_blacklist_probe_interval` (10 min), one scan of a blacklisted message is let through as a probe. If the probe hangs again, the wait doubles. If the message is scanned in full, its entry and strikes are removed ([338e8269f](https://github.com/rspamd/rspamd/commit/338e8269f)). Blocked messages get the `HANG_BLACKLISTED` symbol, and the ClickHouse, Elastic and history_redis exporters record them ([372724e1a](https://github.com/rspamd/rspamd/commit/372724e1a)).
+
+**Who is affected:** Every installation where workers can be terminated for lost heartbeats. That is the default since 4.3.2 (`heartbeats_loss_max = 12`). With `heartbeats_loss_max = 0`, no strikes are recorded and this change has no effect.
+
+**What to do:**
+
+1. Check which messages have strikes or are blacklisted:
+```bash
+curl -s -H 'Password: <password>' http://localhost:11334/hangblacklist
+grep 'hang event:' /var/log/rspamd/rspamd.log
+```
+2. Once the cause is fixed, remove one fingerprint, or use `all` to clear everything. This needs the enable password:
+```bash
+curl -s -X POST -H 'Password: <enable_password>' -H 'Fingerprint: <16 hex digits>' \
+  http://localhost:11334/hangblacklistdelete
+```
+A configuration reload also drops the whole list.
+3. To scan a blacklisted message on demand (this can hang a worker again):
+```bash
+rspamc --ignore-hang-blacklist message.eml
+```
+4. To tune the feature or turn it off, edit `local.d/options.inc`:
+~~~hcl
+hang_blacklist_strikes = 0;               # default: 2, 0 disables the blacklist
+# hang_blacklist_window = 1h;
+# hang_blacklist_ttl = 1d;
+# hang_blacklist_probe_interval = 10min;  # 0 - never probe
+~~~
+
+### 2. Ratelimit Buckets Fill at Their Configured Rate Again
+
+Since [aa85bba86](https://github.com/rspamd/rspamd/commit/aa85bba86) (Rspamd 3.6), the update and pending-cleanup scripts reset a bucket's leak clock to the task's start time. As a result, busy buckets leaked many times faster than configured and almost never filled. This is fixed in [e81af7708](https://github.com/rspamd/rspamd/commit/e81af7708). With the same settings, busy senders can now hit limits that never fired before and get soft rejected.
+
+**Who is affected:** Users of the `ratelimit` module, especially those who tuned `rate` and `burst` by watching how the old version behaved rather than by the nominal values. Existing buckets in Redis stay valid, so no data migration is needed.
+
+**What to do:**
+
+1. Before you upgrade production, switch to symbol-only mode in `local.d/ratelimit.conf`. Rspamd then adds `R_RATELIMIT` (score 0) instead of soft rejecting:
+~~~hcl
+symbol = "R_RATELIMIT";
+~~~
+2. After the upgrade, find the buckets that fire:
+```bash
+grep -E 'ratelimit ".*" exceeded' /var/log/rspamd/rspamd.log
+```
+3. Raise `rate` or `burst` for any bucket that fires on legitimate traffic, then remove `symbol` to turn enforcement back on.
+
+### 3. Stuck Workers Are Aborted With SIGABRT (Core Dumps Possible)
+
+When SIGTERM does not stop a worker that has lost heartbeats, the main process now sends SIGABRT where it used to send SIGKILL ([474048b04](https://github.com/rspamd/rspamd/commit/474048b04)). SIGKILL follows one check later. The worker logs what it was executing (phase, symbol, task, MIME step), its Lua stack and a C backtrace. It then exits on SIGABRT, which writes a core dump wherever the system allows it ([700def7ec](https://github.com/rspamd/rspamd/commit/700def7ec)).
+
+**Who is affected:** Hosts where workers reach `heartbeats_loss_max` and that collect core dumps, through `systemd-coredump`, abrt, apport or a non-zero `ulimit -c`. Crash reports and core files of rspamd workers, which can be large, will start to appear. Monitoring that alerts on crashed processes may fire.
+
+**What to do:**
+
+1. Check for recorded dumps:
+```bash
+coredumpctl list /usr/bin/rspamd
+```
+2. To keep the log report but stop writing core files, add a systemd drop-in:
+```bash
+mkdir -p /etc/systemd/system/rspamd.service.d
+printf '[Service]\nLimitCORE=0\n' > /etc/systemd/system/rspamd.service.d/no-core.conf
+systemctl daemon-reload
+systemctl restart rspamd
+```
