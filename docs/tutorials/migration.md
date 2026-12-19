@@ -2437,3 +2437,85 @@ printf '[Service]\nLimitCORE=0\n' > /etc/systemd/system/rspamd.service.d/no-core
 systemctl daemon-reload
 systemctl restart rspamd
 ```
+
+## Migration to Rspamd 4.3.4
+
+### 1. File and shm message sources are accepted only as request headers
+
+Rspamd now reads the `File`, `Path`, `Shm`, `Shm-Offset` and `Shm-Length` controls only from HTTP request headers ([290457cfe](https://github.com/rspamd/rspamd/commit/290457cfe), [#6439](https://github.com/rspamd/rspamd/pull/6439), see [#6433](https://github.com/rspamd/rspamd/issues/6433)). If a client sends them as URL query arguments, the scanner and the controller reply `400 file and shm message sources are not allowed as query arguments`. This applies on every transport, unix sockets included, and does not depend on `allow_file_and_shm_inputs`. Names are matched without case, so `?path=` is refused as well.
+
+`rspamd_proxy` refuses `File`/`Path` query arguments with `400` and drops `Shm*` query arguments. It no longer maps a file named in the URL.
+
+The header form and the v3 `file`/`shm`/`shm_offset`/`shm_length` metadata keys work as before.
+
+**Who is affected:** MTA integrations, scripts and monitoring checks that put a file path or a shm segment in the query string, for example `/checkv2?File=/path/to/msg.eml`.
+
+**Migration procedure:**
+
+1. Find callers that use the query form:
+```bash
+grep -rniE '[?&](file|path|shm(-offset|-length)?)=' /path/to/integration/configs /path/to/scripts
+```
+2. Move the argument into a request header:
+```bash
+# Before: refused with 400 in 4.3.4
+curl 'http://127.0.0.1:11333/checkv2?File=/var/spool/scan/msg.eml'
+
+# After
+curl -X POST -H 'File: /var/spool/scan/msg.eml' http://127.0.0.1:11333/checkv2
+```
+3. After the upgrade, look for clients that still use the query form:
+```bash
+grep -E 'deny (privileged message source|file message source) query argument' /var/log/rspamd/rspamd.log
+```
+
+The shipped worker configs still set `allow_file_and_shm_inputs = true` for compatibility. Their comments say the default becomes `false` in the next major release. If you depend on file or shm input over TCP, set the option explicitly in your local config or move those clients to a unix socket.
+
+### 2. Controller `/lua` and `/plugins/...` endpoints take no file or shm input over TCP
+
+These endpoints send back data taken from the message. For example, `/plugins/selectors/check_message` returns whatever the selector extracts. Over TCP they now ignore a client-named file or shm segment, even with `allow_file_and_shm_inputs = true`, and scan only a message sent in the request body ([290457cfe](https://github.com/rspamd/rspamd/commit/290457cfe)). Controller listeners on unix sockets keep the capability.
+
+**Who is affected:** tools that call these endpoints on a TCP controller with a `File`, `Path` or `Shm` header in place of a message body.
+
+**Migration procedure:**
+
+1. Send the message in the request body:
+```bash
+curl -H 'Password: <enable_password>' --data-binary @/path/to/msg.eml \
+  'http://127.0.0.1:11334/plugins/selectors/check_message?selector=from:domain'
+```
+2. If the tool must pass a file by reference, connect it to a controller listener on a unix socket.
+
+### 3. `message_rewrite` is ignored in client-supplied settings
+
+Rspamd now removes the `message_rewrite` flag from settings that a client sends in `Settings`, and logs a warning ([290457cfe](https://github.com/rspamd/rspamd/commit/290457cfe)). Combined with the `body_block` protocol flag, this flag made the reply include the message body. It is meant only for messages whose body was replaced with `task:set_message()`, and that call still sets the flag itself.
+
+**Who is affected:** clients that send `Settings: {"flags":["message_rewrite"]}` to get the message body back in the reply.
+
+**Migration procedure:**
+
+1. Remove `message_rewrite` from the settings the client sends. Rules that rewrite the body with `task:set_message()` need no change.
+2. After the upgrade, look for clients that still send the flag:
+```bash
+grep 'ignore flag message_rewrite in client supplied settings' /var/log/rspamd/rspamd.log
+```
+
+### 4. Bayes expiry makes significant tokens persistent again
+
+From 3.13.0 through 4.3.3, `bayes_expiry` treated a token as common unless one class held more than 99% of its hits. Nearly every token was therefore cut to `common_ttl` (10 days by default). Rspamd 4.3.4 brings back the pre-3.13 rule, under which a token is common only when `|spam - ham| <= total * epsilon_common` ([c56654a77](https://github.com/rspamd/rspamd/commit/c56654a77), [#6431](https://github.com/rspamd/rspamd/issues/6431)). Frequent tokens where one class holds more than 3/4 of the hits are made persistent again (their TTL is removed). Other tokens get the classifier's `expire` TTL. **The Bayes database in Redis will grow after the upgrade.**
+
+**Who is affected:** Redis Bayes setups that set `expire` in the classifier config, do not use a `read_only` Redis connection, and are upgrading from 3.13.0 through 4.3.3. The default `statistic.conf` sets no `expire`, so expiry is off unless you turned it on.
+
+**Migration procedure:**
+
+1. Before the upgrade, record the current size of the Bayes Redis:
+```bash
+redis-cli -h <bayes-redis> INFO memory | grep -E '^(used_memory_human|maxmemory_human):'
+redis-cli -h <bayes-redis> DBSIZE
+```
+2. Check that `maxmemory` and the host's RAM leave room for growth.
+3. After the upgrade, watch the expiry cycles. The `significant (N made persistent)` and `common (N discriminated)` counters should move away from almost all tokens being common:
+```bash
+grep 'finished expiry' /var/log/rspamd/rspamd.log | tail -n 5
+```
+4. Repeat step 1 daily for the first week and compare.
