@@ -2519,3 +2519,130 @@ redis-cli -h <bayes-redis> DBSIZE
 grep 'finished expiry' /var/log/rspamd/rspamd.log | tail -n 5
 ```
 4. Repeat step 1 daily for the first week and compare.
+
+## Migration to Rspamd 4.3.5
+
+Most installations can upgrade without changes. Check the sections below if you use the controller without a password, run it behind a reverse proxy, call its HTTP API from scripts, or list several addresses in one IP option.
+
+### 1. Password-less Web Interface Access Is Restricted for Browsers
+
+A browser that relies on `secure_ip`, or on a controller with no password, now gets access without a password only on a page of the controller itself ([8f4760e](https://github.com/rspamd/rspamd/commit/8f4760e86)). The page must be opened by an IP address, as `localhost`, by the hostname of the machine, by a name from `allowed_origins` or `neighbours`, or over HTTPS. Other browser requests get a 401 reply that explains what to change.
+
+**Who is affected:** Users who open the web interface without a password over plain HTTP by another DNS name, through a proxy that rewrites the `Host` header, or from a page of another site. Logging in with a password works as before.
+
+**What to do:**
+
+1. Log in with a password, or list the names you use in `local.d/worker-controller.inc`:
+~~~hcl
+allowed_origins = ["rspamd.example.com", "https://panel.example.com"];
+~~~
+2. If you use nginx, pass the original `Host` header:
+~~~nginx
+proxy_set_header Host $http_host;
+~~~
+3. In a cluster, set `allowed_origins` on every node and include the address where the web interface is opened. Once this option is set, only the listed sites and `neighbours` can read replies from their pages.
+
+Programs such as `rspamc`, `curl` and monitoring agents are not affected unless they send browser headers such as `Origin` or `Accept-Language` ([05945c5](https://github.com/rspamd/rspamd/commit/05945c505)). Such a program should send the `Password` header.
+
+### 2. Controller Commands That Change Data Require POST
+
+Without a `Password` header, `GET` requests to commands that change data are now refused ([8f4760e](https://github.com/rspamd/rspamd/commit/8f4760e86)). A password in the URL does not replace the header here.
+
+**Who is affected:** Scripts that send `GET` to endpoints such as `/statreset`, `/historyreset` or `/fuzzydelhash`, and custom controller plugins with `enable = true` that are called with `GET`. Older versions of `rspamc` continue to work.
+
+**What to do:** Use `POST`, or send the password in the `Password` header:
+
+```bash
+# Access from secure_ip
+curl -X POST http://localhost:11334/statreset
+
+# Access with a password
+curl -X POST -H "Password: your_enable_password" http://localhost:11334/statreset
+```
+
+If a custom plugin endpoint needs the enable password but only reads data, add `allow_get = true` next to `enable = true` in its definition.
+
+### 3. All Forwarded Addresses Must Be Trusted for Password-less Access
+
+Previously, only the last address of the first `X-Forwarded-For` line was checked against `secure_ip`. Now every address in all `X-Forwarded-For` and `X-Real-IP` headers must be trusted, and a request with the `Forwarded` header always needs a password ([3190cda](https://github.com/rspamd/rspamd/commit/3190cdac5)).
+
+**Who is affected:** Users who access the controller without a password through one or more reverse proxies.
+
+**What to do:** Use a password for proxied access (recommended), or list the client and all proxies that appear in these headers in `local.d/worker-controller.inc`:
+
+~~~hcl
+secure_ip = ["127.0.0.1", "::1", "192.0.2.10", "192.0.2.20"];
+~~~
+
+Every address in `secure_ip` gets full access without a password, so keep this list as short as possible.
+
+### 4. Read-Only Password No Longer Permits Signing, Training or Reading Files
+
+If `enable_password` is set, scans sent to the controller with the ordinary `password` can no longer do the following ([bde0954](https://github.com/rspamd/rspamd/commit/bde0954ab)):
+
+- sign messages with DKIM or ARC keys;
+- train neural networks;
+- learn statistics by a flag in client settings;
+- read messages from files or shared memory of the server.
+
+`/plugins/dynconf/dump` also needs the enable password now.
+
+**Who is affected:** Integrations that use the read-only password for any of these operations.
+
+**What to do:** Send the enable password from these clients. Ordinary scans need no changes.
+
+### 5. Netmasks Are No Longer Carried Over in IP Lists
+
+In a list of addresses within one string, an address without a mask used to get the mask of a previous element. Now a mask applies to its own element only, and an address with a missing or invalid mask is a single address ([7a9181f](https://github.com/rspamd/rspamd/commit/7a9181fd7)). This affects options such as `secure_ip` and `local_addrs`, as well as radix maps.
+
+**Who is affected:** Configurations that relied, often unknowingly, on the wider match.
+
+**What to do:** Write the mask for each network explicitly:
+
+~~~hcl
+# Before: 192.168.0.0 also got the /16 mask
+local_addrs = "172.16.0.0/16, 192.168.0.0";
+
+# After
+local_addrs = "172.16.0.0/16, 192.168.0.0/16";
+~~~
+
+After the upgrade, look for `invalid netmask` warnings in the log.
+
+### 6. Learning Returns 422 When a Message Cannot Be Learned
+
+If a message has too few or too many tokens, or is refused by the learn conditions, the controller now replies with HTTP 422 instead of 204 ([a3c51a3](https://github.com/rspamd/rspamd/commit/a3c51a394)).
+
+**Who is affected:** Scripts that call `/learnspam`, `/learnham` or `/learnclass` directly and treat any code other than 2xx as a failure, for example with `curl -f`, and hosts with an older `rspamc`.
+
+**What to do:**
+
+1. Treat 422 as "not learned" and do not retry the same message.
+2. Upgrade `rspamc` on remote hosts together with the server, as the new version handles 422 as a normal reply to a learn command ([ca2e99a](https://github.com/rspamd/rspamd/commit/ca2e99a84)).
+
+### 7. Web Interface Is Sent with a Content-Security-Policy
+
+Static pages of the controller now have the `Content-Security-Policy` and `X-Frame-Options` headers ([8f4760e](https://github.com/rspamd/rspamd/commit/8f4760e86)).
+
+**Who is affected:** Users who show the web interface in a frame on another site, or have a customised `static_dir` with inline scripts or external resources.
+
+**What to do:** To allow framing, list the sites in `local.d/worker-controller.inc`:
+
+~~~hcl
+frame_ancestors = ["https://panel.example.com"];
+~~~
+
+For a customised interface, move inline scripts to separate files, or replace the whole policy with the `content_security_policy` option. An empty string disables both headers, so any site can then show the interface in a frame.
+
+### 8. Lua API: 7z Unpacking and `pool_var` Types
+
+**Who is affected:** Only users with custom Lua scripts or selectors that use these features.
+
+- `rspamd_archive.unpack` no longer reads 7z archives, and an unknown format name is now an error ([f13b7de](https://github.com/rspamd/rspamd/commit/f13b7de50)). Remove 7z unpacking from your scripts. Packing to 7z still works, and Rspamd still lists the files of 7z attachments.
+- The `pool_var` selector accepts only the types `string`, `double`, `int`, `int64` and `bool` ([64e67ab](https://github.com/rspamd/rspamd/commit/64e67ab28)). Replace selectors that use `bucket`, `gstring`, `fstrings` or lists of types.
+
+To find possible uses in your configuration:
+
+```bash
+grep -rnE "pool_var|rspamd_archive|7z" /etc/rspamd/
+```
