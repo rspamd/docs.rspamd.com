@@ -514,7 +514,8 @@ The `metadata` part replaces the per-header approach used in v1/v2 (e.g., `IP:`,
   "user": "authenticated-user",
   "settings_id": "custom-settings",
   "flags": ["body_block", "milter"],
-  "queue_id": "ABC123"
+  "queue_id": "ABC123",
+  "log_tag": "ABC123"
 }
 ```
 

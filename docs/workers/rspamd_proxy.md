@@ -220,19 +220,27 @@ The proxy worker can apply a specific setting using the `settings_id` configured
 
 ### Compare scripts
 
-Comparison scripts are designed for executing straightforward actions with the results obtained from a mirror and the main cluster machine. These scripts do not support asynchronous requests, so your options are limited to logging or writing to files. Below is a basic example of such a script in the configuration:
+Comparison scripts are designed for executing straightforward actions with the results obtained from a mirror and the main cluster machine. These scripts do not support asynchronous requests, so your options are limited to logging or writing to files. The script is called with the following arguments:
+
+| Argument | Description |
+|----------|-------------|
+| `results` | Table with the results of `master` (the main cluster) and of each mirror by its name. If there are no results, the value is a string with the error |
+| `log_tag` | Log tag of the proxy session, the same as in the proxy logs |
+| `queue_id` | Queue ID of the message, `nil` if the client has not sent one. It comes from the `i` macro in milter mode, from the `Queue-Id` header in HTTP mode, and from `queue_id` in the metadata for `/checkv3` |
+
+Below is a basic example of such a script in the configuration:
 
 ~~~hcl
 # local.d/worker-proxy.inc
   script =<<EOD
-return function(results)
+return function(results, log_tag, queue_id)
   local log = require "rspamd_logger"
 
   for k,v in pairs(results) do
     if type(v) == 'table' then
-      log.infox("%s: %s", k, v['score'])
+      log.infox("<%s> qid: <%s>, %s: %s", log_tag, queue_id, k, v['score'])
     else
-      log.infox("err: %s: %s", k, v)
+      log.infox("<%s> qid: <%s>, err: %s: %s", log_tag, queue_id, k, v)
     end
   end
 end
