@@ -35,16 +35,22 @@ In case of connection errors or failures reported by the external service, the f
 
 ~~~hcl
 ...
-  patterns {
-    # symbol_name = "pattern";
-    JUST_EICAR = '^Eicar-Test-Signature$';
-  }
-  patterns_fail { # 1.9.0+
-    # symbol_name = "pattern";
-    ICAP_LIMITS_EXCEEDED = '^Container size violation$';
-  }
+  patterns = [
+    # { symbol_name = 'pattern'; }
+    { JUST_EICAR = '^Eicar-Test-Signature$'; }
+  ];
+  patterns_fail = [ # 1.9.0+
+    # { symbol_name = 'pattern'; }
+    { ICAP_LIMITS_EXCEEDED = '^Container size violation$'; }
+  ];
 ...
 ~~~
+
+The first matching pattern in the list sets the symbol. See [Pattern matching](/modules/antivirus#pattern-matching) for the order of the patterns and their quoting.
+
+:::warning
+For `oletools` and `dcc`, the default configuration already defines `patterns` as an object, and a list in `local.d/external_services.conf` fails to load with `cannot merge an object with an array`. Use the object form there, `patterns { SYMBOL = 'regex'; ... }`, with patterns that can never match the same name.
+:::
 
 By default, the complete email will be sent to the external service system. You can and you have to change this behavior for some services by setting `scan_mime_parts = true;` to send all mime parts detected as attachments separately. If you also want to scan text mimes and images using the AV scanner, you can set the `scan_text_mime` or `scan_image_mime` parameter to "true".
 
@@ -115,16 +121,17 @@ icap {
 
   # if `patterns` is specified threat name will be matched against provided regexes and the related
   # symbol will be yielded if a match is found. If no match is found, default symbol is yielded.
-  patterns {
-    # symbol_name = "pattern";
-    JUST_EICAR = '^Eicar-Test-Signature$';
-  }
+  # Patterns are checked in the order of the list, the first match wins.
+  patterns = [
+    # { symbol_name = 'pattern'; }
+    { JUST_EICAR = '^Eicar-Test-Signature$'; }
+    #{ SANE_MAL = 'Sanesecurity\.Malware\.*'; }
+    #{ CLAM_UNOFFICIAL = 'UNOFFICIAL$'; }
+  ];
   # same as above, but matching on the _FAIL symbol
-  patterns_fail {
-    # symbol_name = "pattern";
-  }
-  # In version 1.7.0+ patterns could be extended
-  #patterns = {SANE_MAL = 'Sanesecurity\.Malware\.*', CLAM_UNOFFICIAL = 'UNOFFICIAL$'};
+  patterns_fail = [
+    # { symbol_name = 'pattern'; }
+  ];
 
   # `whitelist` points to a map of IP addresses. Mail from these addresses is not scanned.
   whitelist = "/etc/rspamd/antivirus.wl";
