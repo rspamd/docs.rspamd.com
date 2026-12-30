@@ -50,8 +50,8 @@ All scanner types support these common options:
 | `action` | string | (none) | Force this action when virus found (e.g., `reject`) |
 | `message` | string | (varies) | Custom rejection message, supports `${SCANNER}` and `${VIRUS}` variables |
 | `whitelist` | string | (none) | Path to map of virus names/signatures to ignore |
-| `patterns` | table | (none) | Regex patterns to map virus names to custom symbols |
-| `patterns_fail` | table | (none) | Regex patterns to map error messages to custom symbols |
+| `patterns` | list or table | (none) | Regex patterns to map virus names to custom symbols, see [Pattern matching](#pattern-matching) |
+| `patterns_fail` | list or table | (none) | Regex patterns to map error messages to custom symbols, see [Pattern matching](#pattern-matching) |
 | `prefix` | string | (auto) | Redis cache key prefix |
 | `cache_expire` | number | 3600 (7200 for virustotal, metadefender, kaspersky_se) | Redis cache expiration time in seconds |
 | `no_cache` | boolean | `false` | Disable Redis caching |
@@ -68,17 +68,27 @@ All scanner types support these common options:
 For virus, encrypted, and macro symbols, patterns can be used to set a dedicated symbol based on the virus name or error message. For failure symbols, use `patterns_fail`:
 
 ~~~hcl
-patterns {
-  # symbol_name = "regex_pattern";
-  JUST_EICAR = '^Eicar-Test-Signature$';
-  SANE_MAL = 'Sanesecurity\.Malware\.*';
-  CLAM_UNOFFICIAL = 'UNOFFICIAL$';
-}
-patterns_fail {
-  # symbol_name = "regex_pattern";
-  CLAM_LIMITS_EXCEEDED = '^Heuristics\.Limits\.Exceeded$';
-}
+patterns = [
+  # { symbol_name = 'regex_pattern'; }
+  { JUST_EICAR = '^Eicar-Test-Signature$'; }
+  { SANE_MAL = 'Sanesecurity\.Malware\.*'; }
+  { CLAM_UNOFFICIAL = 'UNOFFICIAL$'; }
+];
+patterns_fail = [
+  # { symbol_name = 'regex_pattern'; }
+  { CLAM_LIMITS_EXCEEDED = '^Limits Exceeded: '; }
+];
 ~~~
+
+The first pattern that matches sets the symbol. If no pattern matches, the default symbol is used.
+
+Patterns in a list are checked in the order they are written, so put the most important ones first. Keep one symbol per list item. In the example above, `Sanesecurity.Malware.12345.UNOFFICIAL` matches both `SANE_MAL` and `CLAM_UNOFFICIAL`, and always gets `SANE_MAL`.
+
+:::warning
+A single object, `patterns { SYMBOL = 'regex'; ... }`, is also accepted, but its keys are checked in an undefined order that can differ between Rspamd processes. If a name matches several patterns, the resulting symbol is unpredictable. Use this form only if the patterns can never match the same name.
+:::
+
+Write the regex patterns in single quotes: in double quotes, UCL drops the backslash from sequences such as `\.`, and the dot then matches any character.
 
 ### MIME part filtering
 
@@ -145,9 +155,9 @@ clamav {
   servers = "127.0.0.1:3310";
   
   # Pattern-based symbol mapping
-  patterns {
-    JUST_EICAR = '^Eicar-Test-Signature$';
-  }
+  patterns = [
+    { JUST_EICAR = '^Eicar-Test-Signature$'; }
+  ];
   
   # Whitelist virus names/signatures to ignore
   # whitelist = "/etc/rspamd/antivirus.wl";
